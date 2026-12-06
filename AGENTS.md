@@ -37,7 +37,7 @@ Otter Music 是一款 Capacitor 混合架构音乐播放器。当前仅面向 An
 - **逻辑层**：用 `IS_NATIVE` 做条件分支，而非创建两套实现。例如：下载用 `@capacitor/filesystem`（原生）vs 浏览器 download API（Web）；网络请求原生优先直连 API，Web 走代理。
 - **API 层**：`src/lib/api/config.ts` 已封装平台感知的 URL 选择和超时逻辑，新增 API 调用应复用该层而非自行判断平台。
 - **原生插件**：修改 `android/` 下的插件 Java 实现或新增 Capacitor 插件方法后，必须同步更新 `src/plugins/` 下对应的 TS 接口定义。运行 `npm run cap:sync:android` 同步 Web 资源到 Android 项目后才能真机验证。
-- **本地音乐扫描配置**：全盘扫描的排除目录与过滤配置（最小文件大小、排除扩展名）只存原生 `SharedPreferences`（`LocalMusicExcluded` / `LocalMusicScanFilter`），不进 Zustand、不参与同步；改动过滤字段需同时改 `LocalMusicPlugin.java`、`src/plugins/local-music/index.ts` 与 `LocalMusicPage.tsx`。过滤只作用全盘扫描，MediaStore 快速扫描不受影响。
+- **本地音乐扫描配置**：全盘扫描的排除目录与过滤配置（最小文件大小、排除扩展名）只存原生 `SharedPreferences`（`LocalMusicExcluded` / `LocalMusicScanFilter`），不进 Zustand、不参与同步；改动过滤字段需同时改 `LocalMusicPlugin.java`、`src/plugins/local-music/index.ts` 与 `LocalMusicPage.tsx`。过滤只作用全盘扫描，MediaStore 快速扫描不受影响。UI 支持任意阈值（0–100 MB，与原生 `MAX_MIN_FILE_SIZE_KB` 同步）与任意受支持扩展名；`LocalMusicPage.tsx` 的 `SUPPORTED_AUDIO_EXTENSIONS` 是原生 `AUDIO_EXTENSIONS` 的副本，新增/移除音频格式需同时改两处，否则前端校验与扫描范围不一致。
 - **第三方插件改造（patch-package）**：需要改动 `node_modules` 下第三方 Capacitor 插件的原生实现时，**不要直接改完就算**，必须用 `patch-package` 固化：
   1. 直接修改 `node_modules/<pkg>/` 下的文件（Java、`res/`、`.d.ts` 等）；
   2. 先移走插件目录里的 gradle 构建产物（如 `android/build`，否则会被打进补丁；Windows 上这些产物路径过长，会让 `git add` 直接失败，`--exclude` 无法规避，必须移走）；
