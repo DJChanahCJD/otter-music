@@ -39,6 +39,8 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
 
+import org.json.JSONException;
+
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -81,6 +83,15 @@ public class LocalMusicPlugin extends Plugin {
     private static final String EXCLUDED_PREFS = "LocalMusicExcluded";
     private static final String EXCLUDED_FOLDERS_KEY = "excluded_folders";
     private static final String SEPARATOR = "\u001F";
+
+    /** 全盘扫描过滤配置：最小文件大小（KB，0 为不限）与排除扩展名。 */
+    private static final String SCAN_FILTER_PREFS = "LocalMusicScanFilter";
+    private static final String MIN_FILE_SIZE_KB_KEY = "min_file_size_kb";
+    private static final String EXCLUDED_EXTENSIONS_KEY = "excluded_extensions";
+    private static final int DEFAULT_MIN_FILE_SIZE_KB = 1024;
+    private static final int MAX_MIN_FILE_SIZE_KB = 100 * 1024;
+    /** 默认只排除 DASH 缓存分片；.ogg/.wav 也可能是真实音乐，交给用户按需勾选。 */
+    private static final String[] DEFAULT_EXCLUDED_EXTENSIONS = {".m4s"};
     private static final String[] DEFAULT_EXCLUDED_PATH_PATTERNS = {
         // English
         "/recordings/call",
@@ -99,6 +110,9 @@ public class LocalMusicPlugin extends Plugin {
         "/录音/电话",
     };
     private Set<String> excludedFolderSet = null;
+    /** 扫描运行在后台线程，配置由主线程写入，故用 volatile 保证可见性。 */
+    private volatile long minFileSizeBytes = DEFAULT_MIN_FILE_SIZE_KB * 1024L;
+    private volatile Set<String> excludedExtensionSet = new HashSet<>(Arrays.asList(DEFAULT_EXCLUDED_EXTENSIONS));
 
     private static final String SCHEME_CONTENT = "content://";
     private static final String[] PROJECTION_MUSIC = {
@@ -280,6 +294,8 @@ public class LocalMusicPlugin extends Plugin {
         scanExecutor.execute(() -> {
             try {
                 excludedFolderSet = loadExcludedFolders();
+                SharedPreferences filterPrefs = getScanFilterPrefs();
+                applyScanFilterConfig(loadMinFileSizeKb(filterPrefs), loadExcludedExtensions(filterPrefs));
                 List<JSObject> filesList = new ArrayList<>();
                 File extStorage = Environment.getExternalStorageDirectory();
                 if (extStorage != null && extStorage.canRead()) scanDirectory(extStorage, filesList, 0);
@@ -311,7 +327,7 @@ public class LocalMusicPlugin extends Plugin {
             if (filesList.size() >= MAX_FILES) return;
             if (file.isDirectory()) {
                 scanDirectory(file, filesList, depth + 1);
-            } else if (isAudioFile(file.getName())) {
+            } else if (isAudioFile(file.getName()) && !isFilteredAudioFile(file)) {
                 JSObject audioFile = extractAudioMetadata(file);
                 if (audioFile != null) filesList.add(audioFile);
             }
@@ -668,6 +684,89 @@ public class LocalMusicPlugin extends Plugin {
         if (normalized.startsWith("/")) normalized = normalized.substring(1);
         if (normalized.endsWith("/")) normalized = normalized.substring(0, normalized.length() - 1);
         return normalized;
+    }
+
+    // --- 全盘扫描过滤配置 ---
+
+    /** 返回最小文件大小（KB）与排除扩展名，供设置界面展示。 */
+    @PluginMethod
+    public void getScanFilterConfig(PluginCall call) {
+        SharedPreferences prefs = getScanFilterPrefs();
+        JSArray extensions = new JSArray();
+        for (String ext : loadExcludedExtensions(prefs)) extensions.put(ext);
+        call.resolve(new JSObject()
+                .put("success", true)
+                .put("minFileSizeKb", loadMinFileSizeKb(prefs))
+                .put("excludedExtensions", extensions));
+    }
+
+    /** 保存过滤配置；裁剪数值范围并规范化扩展名（含点号、小写）。 */
+    @PluginMethod
+    public void setScanFilterConfig(PluginCall call) {
+        Integer minKb = call.getInt("minFileSizeKb");
+        JSArray extensionsArg = call.getArray("excludedExtensions");
+        if (minKb == null || extensionsArg == null) {
+            call.resolve(new JSObject().put("success", false)
+                    .put("error", "minFileSizeKb and excludedExtensions are required"));
+            return;
+        }
+
+        Set<String> extensions = new HashSet<>();
+        try {
+            for (Object item : extensionsArg.toList()) {
+                if (!(item instanceof String)) continue;
+                String ext = ((String) item).trim().toLowerCase();
+                if (ext.startsWith(".") && ext.length() > 1) extensions.add(ext);
+            }
+        } catch (JSONException e) {
+            call.resolve(new JSObject().put("success", false).put("error", "Invalid excludedExtensions"));
+            return;
+        }
+
+        int clamped = Math.max(0, Math.min(minKb, MAX_MIN_FILE_SIZE_KB));
+        getScanFilterPrefs().edit()
+                .putInt(MIN_FILE_SIZE_KB_KEY, clamped)
+                .putString(EXCLUDED_EXTENSIONS_KEY, String.join(SEPARATOR, extensions))
+                .apply();
+        applyScanFilterConfig(clamped, extensions);
+        call.resolve(new JSObject().put("success", true));
+    }
+
+    /** 返回存放扫描过滤配置的 SharedPreferences。 */
+    private SharedPreferences getScanFilterPrefs() {
+        return getContext().getSharedPreferences(SCAN_FILTER_PREFS, Context.MODE_PRIVATE);
+    }
+
+    /** 读取最小文件大小（KB），缺省回落到 1 MB。 */
+    private int loadMinFileSizeKb(SharedPreferences prefs) {
+        return prefs.getInt(MIN_FILE_SIZE_KB_KEY, DEFAULT_MIN_FILE_SIZE_KB);
+    }
+
+    /** 读取排除扩展名；缺省回落默认集合，已存空串表示用户主动清空。 */
+    private Set<String> loadExcludedExtensions(SharedPreferences prefs) {
+        String raw = prefs.getString(EXCLUDED_EXTENSIONS_KEY, null);
+        if (raw == null) return new HashSet<>(Arrays.asList(DEFAULT_EXCLUDED_EXTENSIONS));
+        Set<String> extensions = new HashSet<>();
+        for (String part : raw.split(SEPARATOR)) {
+            if (!part.isEmpty()) extensions.add(part);
+        }
+        return extensions;
+    }
+
+    /** 把配置写入扫描用的内存字段，避免后台线程逐文件读 prefs。 */
+    private void applyScanFilterConfig(int minKb, Set<String> extensions) {
+        minFileSizeBytes = minKb * 1024L;
+        excludedExtensionSet = new HashSet<>(extensions);
+    }
+
+    /** 全盘扫描过滤：小于阈值的文件与配置内扩展名直接跳过，不进入元数据解析。 */
+    private boolean isFilteredAudioFile(File file) {
+        if (file.length() < minFileSizeBytes) return true;
+        String lower = file.getName().toLowerCase();
+        for (String ext : excludedExtensionSet) {
+            if (lower.endsWith(ext)) return true;
+        }
+        return false;
     }
 
     private boolean isAudioFile(String fileName) {

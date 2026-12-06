@@ -92,6 +92,8 @@ const TRACK_WITHOUT_LYRIC: MusicTrack = {
 };
 
 const LRC = "[00:01.00]第一行\n[00:05.00]第二行";
+/** 与 LRC 时间戳对齐的译文，用于验证译文行推送 */
+const T_LRC = "[00:01.00]line one\n[00:05.00]line two";
 
 /** 记录最近一次渲染所在的路由位置，供导航断言使用 */
 const lastLocationRef: { current: ReturnType<typeof useLocation> | null } = {
@@ -128,6 +130,7 @@ describe("useDesktopLyric", () => {
       queue: [TRACK],
       currentIndex: 0,
       desktopLyricEnabled: true,
+      desktopLyricTranslationEnabled: true,
       currentAudioTime: 2,
       lyricOffset: 0,
     });
@@ -180,13 +183,19 @@ describe("useDesktopLyric", () => {
     await flush();
 
     expect(pluginMocks.show).toHaveBeenCalled();
-    expect(pluginMocks.setLyric).toHaveBeenLastCalledWith({ text: "第一行" });
+    expect(pluginMocks.setLyric).toHaveBeenLastCalledWith({
+      text: "第一行",
+      translation: "",
+    });
 
     await act(async () => {
       useMusicStore.setState({ currentAudioTime: 6 });
     });
 
-    expect(pluginMocks.setLyric).toHaveBeenLastCalledWith({ text: "第二行" });
+    expect(pluginMocks.setLyric).toHaveBeenLastCalledWith({
+      text: "第二行",
+      translation: "",
+    });
 
     cleanup();
   });
@@ -199,6 +208,7 @@ describe("useDesktopLyric", () => {
 
     expect(pluginMocks.setLyric).toHaveBeenLastCalledWith({
       text: "测试歌曲 - 歌手",
+      translation: "",
     });
 
     cleanup();
@@ -214,6 +224,7 @@ describe("useDesktopLyric", () => {
 
     expect(pluginMocks.setLyric).toHaveBeenLastCalledWith({
       text: "测试歌曲 - 歌手",
+      translation: "",
     });
 
     cleanup();
@@ -231,6 +242,62 @@ describe("useDesktopLyric", () => {
     });
 
     expect(pluginMocks.setLyric?.mock.calls.length).toBe(before);
+
+    cleanup();
+  });
+
+  it("有译文时把译文一并推送", async () => {
+    vi.mocked(musicApi.getLyric).mockResolvedValue({
+      lyric: LRC,
+      tlyric: T_LRC,
+    });
+
+    render();
+    await flush();
+
+    expect(pluginMocks.setLyric).toHaveBeenLastCalledWith({
+      text: "第一行",
+      translation: "line one",
+    });
+
+    cleanup();
+  });
+
+  it("关闭显示翻译时不推送译文", async () => {
+    useMusicStore.setState({ desktopLyricTranslationEnabled: false });
+    vi.mocked(musicApi.getLyric).mockResolvedValue({
+      lyric: LRC,
+      tlyric: T_LRC,
+    });
+
+    render();
+    await flush();
+
+    expect(pluginMocks.setLyric).toHaveBeenLastCalledWith({
+      text: "第一行",
+      translation: "",
+    });
+
+    cleanup();
+  });
+
+  it("切换显示翻译开关时重推当前行", async () => {
+    vi.mocked(musicApi.getLyric).mockResolvedValue({
+      lyric: LRC,
+      tlyric: T_LRC,
+    });
+
+    render();
+    await flush();
+
+    await act(async () => {
+      useMusicStore.setState({ desktopLyricTranslationEnabled: false });
+    });
+
+    expect(pluginMocks.setLyric).toHaveBeenLastCalledWith({
+      text: "第一行",
+      translation: "",
+    });
 
     cleanup();
   });

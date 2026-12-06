@@ -4,18 +4,18 @@ Otter Music 是一款 Capacitor 混合架构音乐播放器。当前仅面向 An
 
 ## 架构概览
 
-| 层               | 说明                                                                                                                       |
-| ---------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `src/components` | UI 与页面组件，Web/Android 共享                                                                                            |
-| `src/hooks`      | 播放控制与应用行为钩子                                                                                                     |
-| `src/lib`        | 共享逻辑：API 客户端、音乐提供方、存储、工具函数                                                                           |
-| `src/store`      | Zustand store 层，通过 `partialize` 选择性持久化至 IndexedDB                                                               |
-| `src/plugins`    | 自定义 Capacitor 插件（`LocalMusicPlugin`、`BilibiliProxyPlugin`、`AudioRoutePlugin`、`WebViewLoginPlugin`）的 TS 接口定义 |
-| `src/routes`     | react-router-dom 路由层定义                                                                                                |
-| `src/types`      | 共享 TypeScript 类型定义                                                                                                   |
-| `android/`       | Capacitor Android 项目，自定义插件原生实现在此                                                                             |
-| `shared/`        | 前后端共享代码，包含类型定义、工具函数                                                                                     |
-| `functions/`     | Cloudflare functions, 基于 Hono 框架                                                                                       |
+| 层               | 说明                                                                                                                                                                  |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/components` | UI 与页面组件，Web/Android 共享                                                                                                                                       |
+| `src/hooks`      | 播放控制与应用行为钩子                                                                                                                                                |
+| `src/lib`        | 共享逻辑：API 客户端、音乐提供方、存储、工具函数                                                                                                                      |
+| `src/store`      | Zustand store 层，通过 `partialize` 选择性持久化至 IndexedDB                                                                                                          |
+| `src/plugins`    | 自定义 Capacitor 插件（`LocalMusicPlugin`、`BilibiliProxyPlugin`、`AudioRoutePlugin`、`WebViewLoginPlugin`、`DesktopLyricPlugin`、`ScreenAwakePlugin`）的 TS 接口定义 |
+| `src/routes`     | react-router-dom 路由层定义                                                                                                                                           |
+| `src/types`      | 共享 TypeScript 类型定义                                                                                                                                              |
+| `android/`       | Capacitor Android 项目，自定义插件原生实现在此                                                                                                                        |
+| `shared/`        | 前后端共享代码，包含类型定义、工具函数                                                                                                                                |
+| `functions/`     | Cloudflare functions, 基于 Hono 框架                                                                                                                                  |
 
 `shared/` 和 `functions/` 是 npm workspaces，`shared/` 以 `@otter-music/shared` 导入。
 
@@ -37,6 +37,7 @@ Otter Music 是一款 Capacitor 混合架构音乐播放器。当前仅面向 An
 - **逻辑层**：用 `IS_NATIVE` 做条件分支，而非创建两套实现。例如：下载用 `@capacitor/filesystem`（原生）vs 浏览器 download API（Web）；网络请求原生优先直连 API，Web 走代理。
 - **API 层**：`src/lib/api/config.ts` 已封装平台感知的 URL 选择和超时逻辑，新增 API 调用应复用该层而非自行判断平台。
 - **原生插件**：修改 `android/` 下的插件 Java 实现或新增 Capacitor 插件方法后，必须同步更新 `src/plugins/` 下对应的 TS 接口定义。运行 `npm run cap:sync:android` 同步 Web 资源到 Android 项目后才能真机验证。
+- **本地音乐扫描配置**：全盘扫描的排除目录与过滤配置（最小文件大小、排除扩展名）只存原生 `SharedPreferences`（`LocalMusicExcluded` / `LocalMusicScanFilter`），不进 Zustand、不参与同步；改动过滤字段需同时改 `LocalMusicPlugin.java`、`src/plugins/local-music/index.ts` 与 `LocalMusicPage.tsx`。过滤只作用全盘扫描，MediaStore 快速扫描不受影响。
 - **第三方插件改造（patch-package）**：需要改动 `node_modules` 下第三方 Capacitor 插件的原生实现时，**不要直接改完就算**，必须用 `patch-package` 固化：
   1. 直接修改 `node_modules/<pkg>/` 下的文件（Java、`res/`、`.d.ts` 等）；
   2. 先移走插件目录里的 gradle 构建产物（如 `android/build`，否则会被打进补丁；Windows 上这些产物路径过长，会让 `git add` 直接失败，`--exclude` 无法规避，必须移走）；
@@ -98,6 +99,8 @@ Android 原生返回键与 Web 端 Esc 由 `RootLayout` 统一拦截，转发到
 - **桌面歌词**是自有插件，不在补丁里：原生在 `android/app/src/main/java/com/otterhub/music/DesktopLyricPlugin.java`（`MainActivity` 注册、清单声明 `SYSTEM_ALERT_WINDOW`），JS 侧 `src/hooks/useDesktopLyric.ts` 只按与车机歌词相同的时间轴口径（`currentAudioTime`，约 1s 节流）逐行 `setLyric`；原生不解析 LRC、不起定时器，也不管切歌。
 - 悬浮窗权限不能运行时申请：`checkOverlayPermission` 未授权则 `requestOverlayPermission` 跳系统页，用户返回后需再点一次开关再开启。应用前台由 `ActivityLifecycleCallbacks` 自动隐藏、切后台恢复；双击药丸经 `EXTRA_OPEN_SETTINGS` 拉起本应用，JS 侧 `consumeOpenSettings` 消费后跳设置项并展开。
 - 方法探测同上：`isDesktopLyricSupported()` 之外，`setSize`/`setColor`/`consumeOpenSettings` 也要单独探测（旧 APK 的方法表里没有）。
+- **桌面歌词译文行**：`setLyric({ text, translation })` 的 `translation` 可选，原生在原文下方渲染第二个 `TextView`（字号 `fontSp*0.72`、同色系 70% 透明、`GONE` 不占高度），药丸宽度取两行 `measureText` 较大者。译文来源是 `parseLrc(lrc, tlyric)` 的 `line.ttext`，**只有网易云 / QQ / 本地内嵌歌词有**，酷我、咪咕、B站、higequ、播客恒为空——开关对这些音源不产生可见效果，不是 bug。JS 侧去重键含译文（`text\0translation`），因此开关切换时重推当前行即可改屏；`translationEnabled` 用 ref 读取，**不要**放进 `pushText` 的依赖，否则开关切换会重建下游 effect 并闪一次兜底文案。
+- **屏幕常亮**：`ScreenAwakePlugin`（自有插件，`MainActivity` 注册）只做 `FLAG_KEEP_SCREEN_ON` 的 add/clear，标记挂在窗口上，Activity 重建后由原生 `handleOnResume` 按记录状态重放。JS 侧 `src/hooks/useKeepScreenOn.ts` 只在 `active` 为真时下发开启、失活/卸载时清除；挂载点唯一（`FullScreenPlayer`：`isFullScreen && showLyrics && lyricKeepScreenOn`），横屏沉浸因只从歌词视图进入，被同一条件覆盖。开关为 store 的 `lyricKeepScreenOn`（设置项 `LyricStyleSetting`）。
 
 ## 其他
 

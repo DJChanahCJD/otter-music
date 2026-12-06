@@ -90,6 +90,8 @@ export const useMusicStore = create<MusicState>()(
         desktopLyricEnabled: state.desktopLyricEnabled,
         desktopLyricFontSize: state.desktopLyricFontSize,
         desktopLyricColor: state.desktopLyricColor,
+        desktopLyricTranslationEnabled: state.desktopLyricTranslationEnabled,
+        lyricKeepScreenOn: state.lyricKeepScreenOn,
         downloadQuality: state.downloadQuality,
         embedCover: state.embedCover,
         embedLyric: state.embedLyric,

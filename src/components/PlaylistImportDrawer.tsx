@@ -350,8 +350,9 @@ export function PlaylistImportDrawer({
 
   return (
     <Drawer open={open} onOpenChange={(isOpen) => !isOpen && handleClose()}>
-      <DrawerContent className="max-h-[92vh] outline-none overflow-hidden flex flex-col">
-        <DrawerHeader className="pb-2">
+      {/* 固定高度：vaul 的 Content 默认 h-auto，内部 flex-1 + overflow-hidden 会把内容区压到 0 */}
+      <DrawerContent className="h-[70vh] outline-none overflow-hidden flex flex-col">
+        <DrawerHeader className="pb-2 shrink-0">
           <DrawerTitle className="text-center text-lg font-bold">
             导入歌单
           </DrawerTitle>
@@ -377,10 +378,14 @@ export function PlaylistImportDrawer({
             </TabsTrigger>
           </TabsList>
 
-          <TabsContent value="link" className="mt-4 space-y-4">
+          <TabsContent
+            value="link"
+            className="mt-4 space-y-4 min-h-0 overflow-y-auto"
+          >
             {phase === "input" && (
               <>
                 <div className="relative">
+                  {/* 不设 autoFocus：打开即弹键盘会触发 vaul 覆写 inline height，收起后压掉预览区 */}
                   <Link2 className="absolute left-3 top-3 h-4 w-4 text-muted-foreground" />
                   <Input
                     className="pl-9 h-11 bg-muted/40 border-none rounded-xl focus-visible:ring-1 font-mono text-sm"
@@ -388,7 +393,6 @@ export function PlaylistImportDrawer({
                     value={url}
                     onChange={(e) => setUrl(e.target.value)}
                     onKeyDown={(e) => e.key === "Enter" && handleFetch()}
-                    autoFocus
                   />
                 </div>
                 <p className="text-xs text-muted-foreground px-1">
@@ -437,7 +441,7 @@ export function PlaylistImportDrawer({
             )}
           </TabsContent>
 
-          <TabsContent value="file" className="mt-4">
+          <TabsContent value="file" className="mt-4 min-h-0 overflow-y-auto">
             <div
               className={`border-2 border-dashed rounded-2xl p-8 text-center cursor-pointer hover:border-primary/50 hover:bg-muted/20 transition-colors ${
                 isDragOver
@@ -528,7 +532,7 @@ export function PlaylistImportDrawer({
           </TabsContent>
         </Tabs>
 
-        <DrawerFooter className="px-5 pt-2 pb-8">
+        <DrawerFooter className="px-5 pt-2 pb-4 shrink-0">
           {activeTab === "link" && (
             <div className="mt-2 w-full space-y-2">
               {phase === "error" && (
@@ -556,21 +560,21 @@ export function PlaylistImportDrawer({
                 </Button>
               )}
               {phase === "preview" && (
-                <>
-                  <Button
-                    className="h-12 rounded-2xl shadow-lg w-full"
-                    onClick={handleUrlImport}
-                  >
-                    确认导入
-                  </Button>
+                <div className="flex gap-2 w-full">
                   <Button
                     variant="ghost"
-                    className="h-12 rounded-2xl w-full"
+                    className="h-12 rounded-2xl flex-1"
                     onClick={() => setPhase("input")}
                   >
                     返回
                   </Button>
-                </>
+                  <Button
+                    className="h-12 rounded-2xl shadow-lg flex-[2]"
+                    onClick={handleUrlImport}
+                  >
+                    确认导入
+                  </Button>
+                </div>
               )}
               {phase === "importing" && (
                 <Button className="h-12 rounded-2xl w-full" disabled>
@@ -602,21 +606,21 @@ export function PlaylistImportDrawer({
                 </Button>
               )}
               {textPhase === "preview" && (
-                <>
-                  <Button
-                    className="h-12 rounded-2xl shadow-lg w-full"
-                    onClick={handleTextImport}
-                  >
-                    确认导入
-                  </Button>
+                <div className="flex gap-2 w-full">
                   <Button
                     variant="ghost"
-                    className="h-12 rounded-2xl w-full"
+                    className="h-12 rounded-2xl flex-1"
                     onClick={() => setTextPhase("input")}
                   >
                     返回
                   </Button>
-                </>
+                  <Button
+                    className="h-12 rounded-2xl shadow-lg flex-[2]"
+                    onClick={handleTextImport}
+                  >
+                    确认导入
+                  </Button>
+                </div>
               )}
               {textPhase === "importing" && (
                 <Button className="h-12 rounded-2xl w-full" disabled>

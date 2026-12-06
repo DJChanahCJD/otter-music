@@ -77,6 +77,23 @@ export interface ExcludedFolderMutationResult {
   error?: string;
 }
 
+/** 全盘扫描过滤配置（保存在原生 SharedPreferences，不参与同步）。 */
+export interface ScanFilterConfig {
+  /** 最小文件大小（KB），0 表示不限制 */
+  minFileSizeKb: number;
+  /** 排除的音频扩展名，含点号，如 [".m4s"] */
+  excludedExtensions: string[];
+}
+
+export interface ScanFilterConfigResult extends ScanFilterConfig {
+  success: boolean;
+}
+
+export interface ScanFilterMutationResult {
+  success: boolean;
+  error?: string;
+}
+
 export interface LocalMusicPlugin {
   scanLocalMusic(): Promise<ScanResult>;
   scanAllStorage(): Promise<ScanResult>;
@@ -106,6 +123,10 @@ export interface LocalMusicPlugin {
     folder: string;
   }): Promise<ExcludedFolderMutationResult>;
   pickExcludedDirectory(): Promise<PickDirectoryResult>;
+  getScanFilterConfig(): Promise<ScanFilterConfigResult>;
+  setScanFilterConfig(
+    options: ScanFilterConfig
+  ): Promise<ScanFilterMutationResult>;
   addListener(
     eventName: "darkModeChange",
     listenerFunc: (event: DarkModeChangeEvent) => void

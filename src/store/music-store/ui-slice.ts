@@ -46,6 +46,10 @@ export interface UiSlice {
   desktopLyricFontSize: number;
   /** 桌面歌词字色（hex，如 "#FFFFFF"），默认与原生初始颜色一致 */
   desktopLyricColor: string;
+  /** 桌面歌词：有译文时在原文下方追加译文行 */
+  desktopLyricTranslationEnabled: boolean;
+  /** 全屏歌词视图打开时保持屏幕常亮 */
+  lyricKeepScreenOn: boolean;
   playbackSpeed: number;
   isFullScreenPlayer: boolean;
   setQuality: (quality: string) => void;
@@ -76,6 +80,8 @@ export interface UiSlice {
   setDesktopLyricEnabled: (enable: boolean) => void;
   setDesktopLyricFontSize: (size: number) => void;
   setDesktopLyricColor: (color: string) => void;
+  setDesktopLyricTranslationEnabled: (enable: boolean) => void;
+  setLyricKeepScreenOn: (enable: boolean) => void;
   setPlaybackSpeed: (speed: number) => void;
   setIsFullScreenPlayer: (isFullScreen: boolean) => void;
 }
@@ -109,6 +115,8 @@ export const createUiSlice: StateCreator<MusicState, [], [], UiSlice> = (
   desktopLyricEnabled: false,
   desktopLyricFontSize: 15,
   desktopLyricColor: "#FFFFFF",
+  desktopLyricTranslationEnabled: true,
+  lyricKeepScreenOn: true,
   playbackSpeed: 1.0,
   isFullScreenPlayer: false,
   setQuality: (quality) => set({ quality }),
@@ -143,6 +151,9 @@ export const createUiSlice: StateCreator<MusicState, [], [], UiSlice> = (
   setDesktopLyricFontSize: (desktopLyricFontSize) =>
     set({ desktopLyricFontSize }),
   setDesktopLyricColor: (desktopLyricColor) => set({ desktopLyricColor }),
+  setDesktopLyricTranslationEnabled: (desktopLyricTranslationEnabled) =>
+    set({ desktopLyricTranslationEnabled }),
+  setLyricKeepScreenOn: (lyricKeepScreenOn) => set({ lyricKeepScreenOn }),
   setPlaybackSpeed: (playbackSpeed) => set({ playbackSpeed }),
   setIsFullScreenPlayer: (isFullScreenPlayer) => set({ isFullScreenPlayer }),
 });

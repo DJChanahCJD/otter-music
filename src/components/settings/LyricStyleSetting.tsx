@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Type } from "lucide-react";
 import { SettingItem } from "./SettingItem";
 import { Slider } from "@/components/ui/slider";
+import { Switch } from "@/components/ui/switch";
 import { useMusicStore, type LyricAlign } from "@/store/music-store";
 import { useShallow } from "zustand/react/shallow";
 import { cn } from "@/lib/utils";
@@ -24,6 +25,8 @@ export function LyricStyleSetting() {
     setLyricFontSize,
     lyricOffset,
     setLyricOffset,
+    lyricKeepScreenOn,
+    setLyricKeepScreenOn,
   } = useMusicStore(
     useShallow((state) => ({
       lyricAlign: state.lyricAlign,
@@ -32,6 +35,8 @@ export function LyricStyleSetting() {
       setLyricFontSize: state.setLyricFontSize,
       lyricOffset: state.lyricOffset,
       setLyricOffset: state.setLyricOffset,
+      lyricKeepScreenOn: state.lyricKeepScreenOn,
+      setLyricKeepScreenOn: state.setLyricKeepScreenOn,
     }))
   );
 
@@ -126,6 +131,24 @@ export function LyricStyleSetting() {
               <span>0</span>
               <span>+1s 推迟</span>
             </div>
+          </div>
+
+          {/* 常亮：阅读歌词时不按系统超时息屏（仅 Android 原生端生效） */}
+          <div className="flex items-center justify-between gap-4">
+            <div className="min-w-0">
+              <p className="text-xs text-muted-foreground">看歌词时常亮</p>
+              <p className="mt-0.5 text-[11px] text-muted-foreground/70">
+                不自动息屏，退出歌词视图后恢复
+              </p>
+            </div>
+
+            {/* 阻止冒泡：点开关不应触发整行的展开/收起 */}
+            <span onClick={(e) => e.stopPropagation()}>
+              <Switch
+                checked={lyricKeepScreenOn}
+                onCheckedChange={setLyricKeepScreenOn}
+              />
+            </span>
           </div>
         </div>
       }

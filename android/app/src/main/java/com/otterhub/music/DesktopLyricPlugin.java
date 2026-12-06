@@ -68,6 +68,10 @@ public class DesktopLyricPlugin extends Plugin {
     private static final int SHRINK_THRESHOLD_DP = 24;
     /** 双击歌词时随启动 Intent 传递的 extra 标记 */
     private static final String EXTRA_OPEN_SETTINGS = "openDesktopLyricSettings";
+    /** 译文行字号相对原文的比例 */
+    private static final float TRANSLATION_SCALE = 0.72f;
+    /** 译文行透明度（ARGB alpha，约 70%） */
+    private static final int TRANSLATION_ALPHA = 0xB3;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
@@ -76,6 +80,8 @@ public class DesktopLyricPlugin extends Plugin {
     private LinearLayout overlayView;
     private WindowManager.LayoutParams overlayParams;
     private TextView lyricText;
+    /** 译文行；无译文时 GONE（不占高度），字号/字色跟随原文 */
+    private TextView lyricTranslation;
 
     /** 用户期望的显示状态（show/hide/三击关闭驱动），与"因本应用前台临时隐藏"解耦 */
     private boolean userVisible;
@@ -87,6 +93,10 @@ public class DesktopLyricPlugin extends Plugin {
     private int lyricColor = Color.WHITE;
     /** 最近一次推送的歌词文本，窗口重新挂载时恢复 */
     private String lastText = "";
+    /** 最近一次推送的译文，窗口重新挂载时恢复 */
+    private String lastTranslation = "";
+    /** 已上屏内容签名（原文 \0 译文），换行时据此去重 */
+    private String shownContent = "";
     /** 状态栏 + 刘海/挖孔的 top inset，单位 px；insets 派发与资源值取 max */
     private int statusBarTop;
     /** 用户在状态栏下方基础上额外下拖的偏移，0 表示默认紧贴状态栏 */
@@ -258,14 +268,23 @@ public class DesktopLyricPlugin extends Plugin {
         });
     }
 
-    /** 更新当前歌词行文本；窗口未挂载时仅缓存，挂载后恢复显示 */
+    /**
+     * 更新当前歌词行文本与译文。
+     *
+     * `translation` 为可选参数：缺省或空串表示该行无译文（译文行隐藏）。
+     * 窗口未挂载时仅缓存，挂载后恢复显示。
+     */
     @PluginMethod
     public void setLyric(PluginCall call) {
         String text = call.getString("text", "");
+        String rawTranslation = call.getString("translation", "");
+        final String translation = rawTranslation == null ? "" : rawTranslation;
+
         onUi(() -> {
             lastText = text;
+            lastTranslation = translation;
             if (lyricText != null) {
-                animateLyricText(text);
+                animateLyricContent(text, translation);
             }
             call.resolve();
         });
@@ -284,7 +303,15 @@ public class DesktopLyricPlugin extends Plugin {
             fontSp = size;
             if (lyricText != null) {
                 lyricText.setTextSize(TypedValue.COMPLEX_UNIT_SP, size);
+                animateWindowWidth(computeContentWidth());
             }
+            if (lyricTranslation != null) {
+                lyricTranslation.setTextSize(
+                    TypedValue.COMPLEX_UNIT_SP,
+                    translationSp(size)
+                );
+            }
+            refreshWindowSize(); // 字号变化会改变药丸高度
             call.resolve();
         });
     }
@@ -305,6 +332,10 @@ public class DesktopLyricPlugin extends Plugin {
             lyricColor = parsed;
             if (lyricText != null) {
                 lyricText.setTextColor(parsed);
+            }
+            // 译文行同色系、更淡
+            if (lyricTranslation != null) {
+                lyricTranslation.setTextColor(withAlpha(parsed, TRANSLATION_ALPHA));
             }
             call.resolve();
         });
@@ -338,6 +369,7 @@ public class DesktopLyricPlugin extends Plugin {
         overlayView = null;
         overlayParams = null;
         lyricText = null;
+        lyricTranslation = null;
     }
 
     /**
@@ -388,6 +420,34 @@ public class DesktopLyricPlugin extends Plugin {
         lyricText.setMaxWidth((int) (ctx.getResources().getDisplayMetrics().widthPixels * 0.8f));
         lyricText.setText(lastText);
         root.addView(lyricText);
+
+        // 译文行：同色系更淡、字号略小，无译文时隐藏且不占高度
+        lyricTranslation = new TextView(ctx);
+        lyricTranslation.setTextColor(withAlpha(lyricColor, TRANSLATION_ALPHA));
+        lyricTranslation.setGravity(Gravity.CENTER);
+        lyricTranslation.setTextSize(
+            TypedValue.COMPLEX_UNIT_SP,
+            translationSp(fontSp)
+        );
+        lyricTranslation.setTypeface(Typeface.DEFAULT_BOLD);
+        lyricTranslation.setShadowLayer(dp(3), dp(1), dp(1), 0xB3000000);
+        lyricTranslation.setMaxLines(1);
+        lyricTranslation.setEllipsize(TextUtils.TruncateAt.END);
+        lyricTranslation.setMaxWidth(lyricText.getMaxWidth());
+        lyricTranslation.setText(lastTranslation);
+        lyricTranslation.setVisibility(
+            lastTranslation.isEmpty() ? View.GONE : View.VISIBLE
+        );
+        LinearLayout.LayoutParams translationParams = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        translationParams.topMargin = (int) dp(2);
+        lyricTranslation.setLayoutParams(translationParams);
+        root.addView(lyricTranslation);
+
+        // 恢复内容视为已上屏，避免重挂载后同一行再播一次换行动画
+        shownContent = lastText + "\u0000" + lastTranslation;
 
         // 适配状态栏/刘海/挖孔：以系统 insets 与经典资源值取 max 作为 top 基准
         computeStatusBarTopFromResource();
@@ -494,45 +554,107 @@ public class DesktopLyricPlugin extends Plugin {
         });
     }
 
-    /** 更新歌词文本；非空且内容变化时播放"下沉淡出 → 上浮淡入"换行动画 */
-    private void animateLyricText(String text) {
-        if (text.equals(lyricText.getText().toString())) return;
+    /**
+     * 更新两行内容；内容变化时播放"下沉淡出 → 上浮淡入"换行动画。
+     * 两行同步开合，避免原文与译文换行节奏错位。
+     */
+    private void animateLyricContent(String text, String translation) {
+        if (lyricText == null || lyricTranslation == null) return;
 
-        if (text.isEmpty()) {
+        String key = text + "\u0000" + translation;
+        if (key.equals(shownContent)) return;
+        shownContent = key;
+
+        // 空原文（关闭桌面歌词时的清屏）无需动画
+        if (text.isEmpty() && translation.isEmpty()) {
             lyricText.setText(text);
-            animateWindowWidth(computeContentWidth(text));
+            lyricTranslation.setText(translation);
+            lyricTranslation.setVisibility(View.GONE);
+            animateWindowWidth(computeContentWidth());
+            refreshWindowSize();
             return;
         }
 
         lyricText.animate().cancel();
-        lyricText.animate()
+        lyricTranslation.animate().cancel();
+
+        lyricText.animate().alpha(0f).translationY(dp(6)).setDuration(FADE_OUT_MS).start();
+        lyricTranslation
+            .animate()
             .alpha(0f)
             .translationY(dp(6))
             .setDuration(FADE_OUT_MS)
             .withEndAction(() -> {
-                if (lyricText == null) return; // 动画期间窗口被移除
+                // 动画期间窗口可能被移除
+                if (lyricText == null || lyricTranslation == null) return;
+
                 lyricText.setText(text);
-                animateWindowWidth(computeContentWidth(text));
+                lyricTranslation.setText(translation);
+                lyricTranslation.setVisibility(
+                    translation.isEmpty() ? View.GONE : View.VISIBLE
+                );
+                animateWindowWidth(computeContentWidth());
+                refreshWindowSize(); // 译文行显隐/换行会改变药丸高度
+
                 lyricText.setTranslationY(-dp(6));
-                lyricText.animate()
-                    .alpha(1f)
-                    .translationY(0f)
-                    .setDuration(FADE_IN_MS)
-                    .start();
+                lyricText.animate().alpha(1f).translationY(0f).setDuration(FADE_IN_MS).start();
+
+                if (!translation.isEmpty()) {
+                    lyricTranslation.setTranslationY(-dp(6));
+                    lyricTranslation.animate()
+                        .alpha(1f)
+                        .translationY(0f)
+                        .setDuration(FADE_IN_MS)
+                        .start();
+                } else {
+                    // 保持 alpha 为 1，下行动画淡出才不会被隐藏状态干扰
+                    lyricTranslation.setAlpha(1f);
+                }
             })
             .start();
     }
 
-    /** 按文本内容计算药丸目标宽度：min(文本宽, maxWidth) + 左右 padding + 2px 余量 */
-    private int computeContentWidth(String text) {
-        if (overlayView == null || lyricText == null) {
+    /** 按两行文本计算药丸目标宽度：取较宽者（译文隐藏时只算原文），再夹到 maxWidth */
+    private int computeContentWidth() {
+        if (overlayView == null || lyricText == null || lyricTranslation == null) {
             return WindowManager.LayoutParams.WRAP_CONTENT;
         }
 
-        float textW = lyricText.getPaint().measureText(text);
+        float textW = lyricText.getPaint().measureText(lyricText.getText().toString());
+
+        if (lyricTranslation.getVisibility() == View.VISIBLE) {
+            float translationW = lyricTranslation
+                .getPaint()
+                .measureText(lyricTranslation.getText().toString());
+            textW = Math.max(textW, translationW);
+        }
+
         int padH = overlayView.getPaddingLeft() + overlayView.getPaddingRight();
         // 留 2px 余量，避免字体度量误差触发 ellipsize 截尾
         return Math.min((int) Math.ceil(textW), lyricText.getMaxWidth()) + padH + (int) dp(2);
+    }
+
+    /** 立即按当前内容重算窗口宽高（内容/字号变化后必须显式触发一次，wrap_content 不会自动重算） */
+    private void refreshWindowSize() {
+        if (overlayView == null || overlayParams == null || windowManager == null) {
+            return;
+        }
+
+        try {
+            windowManager.updateViewLayout(overlayView, overlayParams);
+        } catch (IllegalArgumentException ignored) {
+            // view 已 detach，属竞态，忽略
+        }
+    }
+
+    /** 按原文 sp 换算译文行字号：比例缩放并夹到原生合法区间 */
+    private static float translationSp(float sp) {
+        return Math.max(MIN_FONT_SP, sp * TRANSLATION_SCALE);
+    }
+
+    /** 把颜色替换为指定 alpha（译文行复用原文色相、只降低不透明度） */
+    private static int withAlpha(int color, int alpha) {
+        return (color & 0x00FFFFFF) | (alpha << 24);
     }
 
     /**

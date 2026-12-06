@@ -17,8 +17,11 @@ export interface DesktopLyricPlugin {
   show(): Promise<void>;
   /** 隐藏悬浮歌词条 */
   hide(): Promise<void>;
-  /** 更新当前歌词行 */
-  setLyric(options: { text: string }): Promise<void>;
+  /**
+   * 更新当前歌词行。
+   * `translation` 为可选译文，空/缺省表示该行无译文（悬浮窗译文行隐藏）。
+   */
+  setLyric(options: { text: string; translation?: string }): Promise<void>;
   /** 调整歌词字号（单位 sp） */
   setSize(options: { size: number }): Promise<void>;
   /** 调整歌词字色（hex，如 "#FFFFFF"） */

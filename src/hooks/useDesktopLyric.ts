@@ -43,29 +43,49 @@ export function useDesktopLyric() {
   const lyricOffset = useMusicStore((s) => s.lyricOffset);
   const fontSize = useMusicStore((s) => s.desktopLyricFontSize);
   const fontColor = useMusicStore((s) => s.desktopLyricColor);
+  const translationEnabled = useMusicStore(
+    (s) => s.desktopLyricTranslationEnabled
+  );
 
   const linesRef = useRef<LyricLine[]>([]);
   const pushedRef = useRef<string | null>(null);
+  /** 译文开关的实时值：用 ref 读取，避免 pushText 依赖它而重建下游 effect */
+  const translationEnabledRef = useRef(translationEnabled);
 
   /** 前奏/无歌词时的兜底文案：歌名 - 歌手 */
   const fallbackText = track ? `${track.name} - ${track.artist.join("/")}` : "";
 
-  /** 推送一行文本到悬浮窗，同一行去重避免无意义地刷桥 */
-  const pushText = useCallback((text: string | null) => {
-    if (!isDesktopLyricSupported()) return;
+  /**
+   * 推送一行文本（含可选译文）到悬浮窗。
+   * 去重键包含译文，所以"显示翻译"开关切换后重推时会真正下发差异。
+   * 旧 APK 的 setLyric 忽略多余参数，只显示原文，不会报错。
+   */
+  const pushText = useCallback(
+    (text: string | null, translation?: string | null) => {
+      if (!isDesktopLyricSupported()) return;
 
-    const next = text ?? "";
-    if (pushedRef.current === next) return;
-    pushedRef.current = next;
+      const nextText = text ?? "";
+      const nextTranslation = translationEnabledRef.current
+        ? (translation ?? "")
+        : "";
+      const key = `${nextText}\u0000${nextTranslation}`;
 
-    try {
-      void DesktopLyric.setLyric({ text: next }).catch((e: unknown) =>
-        logger.error("DesktopLyric", "setLyric failed", e)
-      );
-    } catch (e) {
-      logger.error("DesktopLyric", "setLyric threw", e);
-    }
-  }, []);
+      if (pushedRef.current === key) return;
+      pushedRef.current = key;
+
+      try {
+        void DesktopLyric.setLyric({
+          text: nextText,
+          translation: nextTranslation,
+        }).catch((e: unknown) =>
+          logger.error("DesktopLyric", "setLyric failed", e)
+        );
+      } catch (e) {
+        logger.error("DesktopLyric", "setLyric threw", e);
+      }
+    },
+    []
+  );
 
   /** 把某一组歌词行按给定时间定位后推给悬浮窗；前奏回退歌名 */
   const pushAt = useCallback(
@@ -76,10 +96,32 @@ export function useDesktopLyric() {
       }
 
       const index = findActiveLyricIndex(lines, time, offset);
-      pushText(index >= 0 ? lines[index].text : fallback);
+
+      if (index < 0) {
+        pushText(fallback);
+        return;
+      }
+
+      pushText(lines[index].text, lines[index].ttext);
     },
     [pushText]
   );
+
+  // 译文开关切换时重推当前行：去重键含译文，重推会真正改屏。
+  // 首次挂载与 ref 同值，跳过即可（避免与取歌词 effect 重复推送兜底文案）。
+  useEffect(() => {
+    if (translationEnabledRef.current === translationEnabled) return;
+
+    translationEnabledRef.current = translationEnabled;
+
+    const state = useMusicStore.getState();
+    pushAt(
+      linesRef.current,
+      state.currentAudioTime,
+      state.lyricOffset,
+      fallbackText
+    );
+  }, [translationEnabled, pushAt, fallbackText]);
 
   /** 消费原生"双击歌词打开设置"请求；存在则导航到设置页并带上展开标记 */
   const consumeOpenSettings = useCallback(async () => {

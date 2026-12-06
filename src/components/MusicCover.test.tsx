@@ -3,9 +3,10 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MusicCover } from "./MusicCover";
 import { useExitLayerStore } from "@/hooks/useExitLayer";
-import { Capacitor } from "@capacitor/core";
+import { Capacitor, CapacitorHttp } from "@capacitor/core";
 import { Filesystem } from "@capacitor/filesystem";
 import { blobToBase64 } from "@/lib/utils/base64";
+import { LocalMusicPlugin } from "@/plugins/local-music";
 import toast from "react-hot-toast";
 import { ensurePermission } from "@/lib/utils/download";
 
@@ -13,6 +14,7 @@ vi.mock("@capacitor/core", () => ({
   Capacitor: {
     isNativePlatform: vi.fn(() => false),
   },
+  CapacitorHttp: { request: vi.fn() },
 }));
 
 vi.mock("@/lib/api/config", async (importOriginal) => ({
@@ -40,7 +42,22 @@ vi.mock("@/lib/utils/base64", () => ({
   blobToBase64: vi.fn(),
 }));
 
+vi.mock("@/plugins/local-music", () => ({
+  LocalMusicPlugin: {
+    hasAllStoragePermission: vi.fn(),
+    openManageStorageSettings: vi.fn(),
+  },
+}));
+
+vi.mock("@/lib/logger", () => ({
+  logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+
 const SAMPLE_SRC = "https://example.com/cover.jpg";
+
+/** 构造带真实文件头的假封面 base64（尾部补零保证长度足够）。 */
+const base64WithHeader = (bytes: number[]) =>
+  btoa(String.fromCharCode(...bytes, ...Array(20).fill(0)));
 
 describe("MusicCover preview exit stack integration", () => {
   let root: Root | undefined;
@@ -301,6 +318,7 @@ describe("MusicCover native save", () => {
   let root: Root | undefined;
 
   beforeEach(() => {
+    vi.clearAllMocks();
     useExitLayerStore.setState({ stack: [] });
     (
       globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -310,7 +328,17 @@ describe("MusicCover native save", () => {
     vi.mocked(Filesystem.writeFile).mockResolvedValue({
       uri: "pictures://",
     } as any);
+    vi.mocked(CapacitorHttp.request).mockResolvedValue({
+      data: "native-base64",
+      status: 200,
+      headers: {},
+      url: SAMPLE_SRC,
+    });
     vi.mocked(blobToBase64).mockResolvedValue("base64mock");
+    vi.mocked(LocalMusicPlugin.hasAllStoragePermission).mockResolvedValue({
+      hasPermission: true,
+    });
+    vi.mocked(LocalMusicPlugin.openManageStorageSettings).mockResolvedValue();
     globalThis.fetch = vi.fn().mockResolvedValue({
       ok: true,
       blob: vi.fn().mockResolvedValue(new Blob(["fake-image"])),
@@ -332,14 +360,12 @@ describe("MusicCover native save", () => {
     vi.mocked(Capacitor.isNativePlatform).mockReturnValue(false);
   });
 
-  const renderAndSave = async () => {
+  const renderAndSave = async (src: string = SAMPLE_SRC) => {
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
     act(() => {
-      root!.render(
-        <MusicCover src={SAMPLE_SRC} alt="cover" previewable={true} />
-      );
+      root!.render(<MusicCover src={src} alt="cover" previewable={true} />);
     });
 
     const img = container?.querySelector("img");
@@ -357,30 +383,154 @@ describe("MusicCover native save", () => {
     });
   };
 
-  it("saves cover via native fetch + writeFile on Android", async () => {
+  it("saves remote cover via CapacitorHttp to bypass WebView CORS", async () => {
     await renderAndSave();
 
     expect(ensurePermission).toHaveBeenCalled();
-    expect(globalThis.fetch).toHaveBeenCalledWith(SAMPLE_SRC);
-    expect(blobToBase64).toHaveBeenCalled();
+    expect(CapacitorHttp.request).toHaveBeenCalledWith(
+      expect.objectContaining({
+        method: "GET",
+        url: SAMPLE_SRC,
+        responseType: "blob",
+      })
+    );
+    expect(globalThis.fetch).not.toHaveBeenCalled();
     expect(Filesystem.writeFile).toHaveBeenCalledWith(
       expect.objectContaining({
-        path: expect.stringContaining("Pictures/OtterMusic"),
-        data: "base64mock",
+        path: expect.stringMatching(/Pictures\/OtterMusic\/cover\.jpg$/),
+        data: "native-base64",
         directory: "EXTERNAL_STORAGE",
         recursive: true,
       })
     );
   });
 
-  it("shows error toast when fetch fails on native", async () => {
-    globalThis.fetch = vi.fn().mockResolvedValueOnce({
-      ok: false,
-      status: 404,
-    }) as any;
+  it("saves webp cover with .webp extension", async () => {
+    vi.mocked(CapacitorHttp.request).mockResolvedValue({
+      data: base64WithHeader([
+        0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50,
+      ]),
+      status: 200,
+      headers: {},
+      url: SAMPLE_SRC,
+    });
+
+    await renderAndSave();
+
+    expect(Filesystem.writeFile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        path: expect.stringMatching(/Pictures\/OtterMusic\/cover\.webp$/),
+      })
+    );
+  });
+
+  it("saves png cover with .png extension", async () => {
+    vi.mocked(CapacitorHttp.request).mockResolvedValue({
+      data: base64WithHeader([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      status: 200,
+      headers: {},
+      url: SAMPLE_SRC,
+    });
+
+    await renderAndSave();
+
+    expect(Filesystem.writeFile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        path: expect.stringMatching(/Pictures\/OtterMusic\/cover\.png$/),
+      })
+    );
+  });
+
+  it("falls back to .jpg for unknown image header", async () => {
+    vi.mocked(CapacitorHttp.request).mockResolvedValue({
+      data: base64WithHeader([0x00, 0x01, 0x02, 0x03]),
+      status: 200,
+      headers: {},
+      url: SAMPLE_SRC,
+    });
+
+    await renderAndSave();
+
+    expect(Filesystem.writeFile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        path: expect.stringMatching(/Pictures\/OtterMusic\/cover\.jpg$/),
+      })
+    );
+  });
+
+  it("strips data: prefix and Android Base64 line breaks", async () => {
+    vi.mocked(CapacitorHttp.request).mockResolvedValue({
+      data: "data:image/jpeg;base64,native-\r\nbase64",
+      status: 200,
+      headers: {},
+      url: SAMPLE_SRC,
+    });
+
+    await renderAndSave();
+
+    expect(Filesystem.writeFile).toHaveBeenCalledWith(
+      expect.objectContaining({ data: "native-base64" })
+    );
+  });
+
+  it("uses fetch for blob: cover URLs (Bilibili native covers)", async () => {
+    await renderAndSave("blob:http://localhost/cover-blob");
+
+    expect(CapacitorHttp.request).not.toHaveBeenCalled();
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      "blob:http://localhost/cover-blob"
+    );
+    expect(blobToBase64).toHaveBeenCalled();
+    expect(Filesystem.writeFile).toHaveBeenCalledWith(
+      expect.objectContaining({ data: "base64mock" })
+    );
+  });
+
+  it("takes base64 payload directly from data: cover URLs", async () => {
+    await renderAndSave("data:image/jpeg;base64,embedded-base64");
+
+    expect(CapacitorHttp.request).not.toHaveBeenCalled();
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+    expect(Filesystem.writeFile).toHaveBeenCalledWith(
+      expect.objectContaining({ data: "embedded-base64" })
+    );
+  });
+
+  it("shows download error and skips write when HTTP fails", async () => {
+    vi.mocked(CapacitorHttp.request).mockResolvedValue({
+      data: "",
+      status: 403,
+      headers: {},
+      url: SAMPLE_SRC,
+    });
+
+    await renderAndSave();
+
+    expect(toast.error).toHaveBeenCalledWith("封面下载失败，请检查网络");
+    expect(Filesystem.writeFile).not.toHaveBeenCalled();
+  });
+
+  it("guides to all-files-access settings when write fails without permission", async () => {
+    vi.mocked(Filesystem.writeFile).mockRejectedValue(new Error("EACCES"));
+    vi.mocked(LocalMusicPlugin.hasAllStoragePermission).mockResolvedValue({
+      hasPermission: false,
+    });
+
+    await renderAndSave();
+
+    expect(toast.error).toHaveBeenCalledWith(
+      "请开启「所有文件访问权限」后重试",
+      { duration: 4000 }
+    );
+    expect(LocalMusicPlugin.openManageStorageSettings).toHaveBeenCalled();
+  });
+
+  it("shows generic error when write fails with permission granted", async () => {
+    vi.mocked(Filesystem.writeFile).mockRejectedValue(new Error("EIO"));
 
     await renderAndSave();
 
     expect(toast.error).toHaveBeenCalledWith("保存失败，请重试");
+    expect(LocalMusicPlugin.openManageStorageSettings).not.toHaveBeenCalled();
   });
 });
