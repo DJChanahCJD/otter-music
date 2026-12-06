@@ -94,7 +94,7 @@ Android 原生返回键与 Web 端 Esc 由 `RootLayout` 统一拦截，转发到
 
 系统媒体控件（通知栏/锁屏/蓝牙）的原生实现**不在 `android/` 下**，而在第三方插件补丁 `patches/@jofr+capacitor-media-session+4.0.0.patch`（`MediaSessionPlugin` / `MediaSessionService` / `MediaSessionCallback` / `definitions.d.ts` + 通知按钮图标）。改这里的代码必须走上面的 patch-package 流程，只改 `node_modules` 不算完成。
 
-- **车机歌词**（iOS/Android 通用做法，不是本项目自创）：AVRCP 协议没有歌词字段，故把当前歌词行写进 `TITLE`（`MediaSessionService#setCarLyric`）。`src/hooks/useCarLyric.ts` 只覆写蓝牙端读取的 MediaMetadata，通知栏与锁屏仍显示歌名；总开关为 store 的 `carLyricEnabled`（设置项 `CarLyricSetting`）。
+- **车机歌词**（iOS/Android 通用做法，不是本项目自创）：AVRCP 协议没有歌词字段，故把当前歌词行写进 `TITLE`（`MediaSessionService#setCarLyric`）。`src/hooks/useCarLyric.ts` 只覆写蓝牙端读取的 MediaMetadata，通知栏与锁屏仍显示歌名；总开关为 store 的 `carLyricEnabled`（设置项：`LyricStyleSetting` 展开区内的「车载歌词」）。
 - 插件代理按原生上报的方法表（`cap.PluginHeaders`）转发：未同步原生改动时 `MediaSession.setCarLyric` 是 `undefined`，**直接调用会同步抛 TypeError，`.catch` 接不住**。调用前必须先过 `isCarLyricSupported()` 探测。
 - **桌面歌词**是自有插件，不在补丁里：原生在 `android/app/src/main/java/com/otterhub/music/DesktopLyricPlugin.java`（`MainActivity` 注册、清单声明 `SYSTEM_ALERT_WINDOW`），JS 侧 `src/hooks/useDesktopLyric.ts` 只按与车机歌词相同的时间轴口径（`currentAudioTime`，约 1s 节流）逐行 `setLyric`；原生不解析 LRC、不起定时器，也不管切歌。
 - 悬浮窗权限不能运行时申请：`checkOverlayPermission` 未授权则 `requestOverlayPermission` 跳系统页，用户返回后需再点一次开关再开启。应用前台由 `ActivityLifecycleCallbacks` 自动隐藏、切后台恢复；双击药丸经 `EXTRA_OPEN_SETTINGS` 拉起本应用，JS 侧 `consumeOpenSettings` 消费后跳设置项并展开。

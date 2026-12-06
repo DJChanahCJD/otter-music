@@ -37,10 +37,13 @@ export function SleepTimerDrawer({
   const setSleepTimerEndTime = useMusicStore((s) => s.setSleepTimerEndTime);
 
   const [localDuration, setLocalDuration] = useState(duration);
+  // 输入框文本与滑杆数值分开维护：编辑期间允许空串，否则已有数字删不掉
+  const [durationInput, setDurationInput] = useState(String(duration));
 
   const handleOpenChange = (nextOpen: boolean) => {
     if (nextOpen) {
       setLocalDuration(duration);
+      setDurationInput(String(duration));
     }
     onOpenChange(nextOpen);
   };
@@ -48,11 +51,33 @@ export function SleepTimerDrawer({
   const handleSliderChange = ([value]: number[]) => {
     const clamped = Math.max(1, Math.min(120, value));
     setLocalDuration(clamped);
+    setDurationInput(String(clamped));
+  };
+
+  /** 输入时只保留数字并允许空串（中间态）；合法值即时同步滑杆 */
+  const handleInputChange = (raw: string) => {
+    const digits = raw.replace(/\D/g, "").slice(0, 3);
+    setDurationInput(digits);
+    if (digits === "") return;
+    const val = parseInt(digits, 10);
+    if (val >= 1) setLocalDuration(Math.min(120, val));
+  };
+
+  /** 失焦/确认时把文本收敛为 1-120，空值回落到上次有效值 */
+  const commitInput = (): number => {
+    const val = parseInt(durationInput, 10);
+    const next = Number.isNaN(val)
+      ? localDuration
+      : Math.max(1, Math.min(120, val));
+    setLocalDuration(next);
+    setDurationInput(String(next));
+    return next;
   };
 
   const handleStart = () => {
-    const durationSeconds = localDuration * 60;
-    setDuration(localDuration);
+    const minutes = commitInput();
+    const durationSeconds = minutes * 60;
+    setDuration(minutes);
     setStopAfterCurrentTrack(false);
     setSleepTimerRemaining(durationSeconds);
     setSleepTimerEndTime(Date.now() + durationSeconds * 1000);
@@ -92,14 +117,16 @@ export function SleepTimerDrawer({
             <span className="text-sm text-muted-foreground">时长</span>
             <div className="flex items-center gap-2">
               <input
-                type="number"
-                min={1}
-                max={120}
-                value={localDuration}
-                onChange={(e) => {
-                  const val = parseInt(e.target.value, 10);
-                  if (!isNaN(val)) {
-                    setLocalDuration(Math.max(1, Math.min(120, val)));
+                type="text"
+                inputMode="numeric"
+                enterKeyHint="done"
+                value={durationInput}
+                onChange={(e) => handleInputChange(e.target.value)}
+                onBlur={commitInput}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    commitInput();
+                    e.currentTarget.blur();
                   }
                 }}
                 className="w-16 h-8 text-center text-sm bg-background border border-border rounded-md focus:outline-none focus:ring-1 focus:ring-primary"
