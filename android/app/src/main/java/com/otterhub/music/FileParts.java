@@ -46,8 +46,11 @@ final class FileParts {
      */
     static void replace(File target, List<Part> parts, long sourceSize, long expectedSize) throws IOException {
         if (!target.isFile()) throw new IOException("File not found");
-        // 短名称：原文件名加后缀可能超过 255 字节上限
-        File temp = File.createTempFile(".otter-", ".tmp", target.getParentFile());
+        // 短名称：原文件名加后缀可能超过 255 字节上限。
+        // 沿用原扩展名：Android 11+ 的 Music 等公共目录只允许创建对应类型的文件，.tmp 会被拒绝
+        int dot = target.getName().lastIndexOf('.');
+        String extension = dot > 0 ? target.getName().substring(dot) : ".tmp";
+        File temp = File.createTempFile(".otter-", extension, target.getParentFile());
         boolean replaced = false;
         try {
             try (FileInputStream in = new FileInputStream(target);
