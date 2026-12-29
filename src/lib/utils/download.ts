@@ -11,7 +11,7 @@ import {
 import { MusicSource, MusicTrack } from "@/types/music";
 import type { AudioFormat } from "@otter-music/shared";
 import toast from "react-hot-toast";
-import { base64ToBlob } from "@/lib/utils/base64";
+import { base64ToBytes } from "@/lib/utils/base64";
 import { LocalMusicFile, LocalMusicPlugin } from "@/plugins/local-music";
 import { useDownloadStore } from "@/store/download-store";
 import { useMusicStore } from "@/store/music-store";
@@ -20,7 +20,8 @@ import { toastUtils } from "./toast";
 import { getProxyUrl, isProxyUrl, IS_NATIVE } from "@/lib/api/config";
 import { logger } from "@/lib/logger";
 import { processBatchIO } from "@/lib/utils";
-import { embedMetadata, fetchEmbedLyric } from "./id3-embed";
+import { fetchEmbedTags } from "./id3-embed";
+import type { EmbedTags, TagContainer } from "./tag-writer";
 import { getCachedBilibiliAudioFormat } from "@/lib/bilibili/bilibili-cache";
 
 /**
@@ -312,19 +313,51 @@ async function downloadNative(
   }
 }
 
-/** 原生端内嵌时整个音频会以 base64 往返 Capacitor 桥，Java 与 WebView 各持有多份副本，
- *  内存放大数倍。超过该大小直接跳过，避免 OutOfMemoryError。
- *  FLAC 不受此限制：走原生流式重写 VORBIS_COMMENT，音频帧不经过 JS。 */
-const NATIVE_EMBED_MAX_BYTES = 10 * 1024 * 1024;
+/**
+ * 按文件头判断真实容器格式，不看扩展名：
+ * 无损音质（如网易云 999）可能返回 FLAC，但 track.audioFormat 未标记。
+ */
+function detectAudioContainer(head: Uint8Array): TagContainer | null {
+  const magic = String.fromCharCode(...head.subarray(0, 4));
+  if (magic === "fLaC") return "flac";
+  if (magic.startsWith("ID3")) return "mp3";
+  // MPEG 帧同步：0xFF 后跟 111xxxxx
+  if (head[0] === 0xff && (head[1] & 0xe0) === 0xe0) return "mp3";
+  return null;
+}
+
+/** 按容器收集标签；没有可写内容时返回 null。 */
+async function collectTags(
+  track: MusicTrack,
+  container: TagContainer
+): Promise<EmbedTags | null> {
+  const { embedCover, embedLyric } = useMusicStore.getState();
+  const tags = await fetchEmbedTags(track, { embedCover, embedLyric });
+  // FLAC 只写封面与歌词
+  if (container === "flac" && !tags.cover && !tags.lyrics) return null;
+  return tags;
+}
+
+/** 原生方法是否存在：未同步原生改动时方法为 undefined，直接调用会同步抛 TypeError。 */
+function isApplyPartsSupported(): boolean {
+  const probe = LocalMusicPlugin as Partial<typeof LocalMusicPlugin>;
+  return typeof probe.applyParts === "function";
+}
 
 /**
- * 读取文件头判断真实容器格式。
- * 无损音质（如网易云 999）可能返回 FLAC，但 track.audioFormat 未标记，
- * 若按扩展名走 MP3 分支会读取整文件并在 JS 侧写 ID3，既 OOM 又会写坏文件。
+ * 原生端元数据嵌入：JS 只读取文件头与旧标签并生成新标签，
+ * 音频由原生按区间复制，因此没有体积上限。失败时保留未打标签的原文件。
  */
-async function detectAudioContainer(
-  filePath: string
-): Promise<"mp3" | "flac" | null> {
+async function embedMetadataNative(
+  filePath: string,
+  track: MusicTrack,
+  toastId?: string
+) {
+  if (!isApplyPartsSupported()) {
+    logger.warn("download", "当前安装包不支持元数据内嵌，请更新应用");
+    return;
+  }
+
   try {
     const head = await Filesystem.readFile({
       path: filePath,
@@ -332,175 +365,36 @@ async function detectAudioContainer(
       offset: 0,
       length: 12,
     });
-
-    const binary = atob((head.data as string).replace(/\s+/g, ""));
-    const byteAt = (index: number) => binary.charCodeAt(index);
-
-    // "fLaC"
-    if (
-      binary.length >= 4 &&
-      byteAt(0) === 0x66 &&
-      byteAt(1) === 0x4c &&
-      byteAt(2) === 0x61 &&
-      byteAt(3) === 0x43
-    ) {
-      return "flac";
-    }
-
-    // "ID3"（ID3v2 标签头）
-    if (
-      binary.length >= 3 &&
-      byteAt(0) === 0x49 &&
-      byteAt(1) === 0x44 &&
-      byteAt(2) === 0x33
-    ) {
-      return "mp3";
-    }
-
-    // MPEG 帧同步：0xFF 后跟 111xxxxx
-    if (
-      binary.length >= 2 &&
-      byteAt(0) === 0xff &&
-      (byteAt(1) & 0xe0) === 0xe0
-    ) {
-      return "mp3";
-    }
-
-    return null;
-  } catch (e) {
-    logger.warn("download", "读取文件头失败，跳过元数据嵌入", e, { filePath });
-    return null;
-  }
-}
-
-async function embedMetadataNative(
-  filePath: string,
-  track: MusicTrack,
-  toastId?: string
-) {
-  // 以真实文件头判断容器：无损音质可能返回 FLAC，但 track.audioFormat 未标记
-  const container = await detectAudioContainer(filePath);
-
-  if (container === "flac") {
-    await embedLyricsToFlac(filePath, track, toastId);
-    return;
-  }
-  if (container !== "mp3") {
-    logger.warn("download", "非 MP3/FLAC 文件，跳过元数据嵌入", { filePath });
-    return;
-  }
-
-  try {
-    // 先把大文件挡在 JS 侧之外，避免 base64 往返触发 OutOfMemoryError
-    const stat = await Filesystem.stat({
-      path: filePath,
-      directory: STORAGE_CONFIG.BASE_DIR,
-    });
-    if (stat.size > NATIVE_EMBED_MAX_BYTES) {
-      logger.warn(
-        "download",
-        `文件过大 (${(stat.size / 1024 / 1024).toFixed(1)}MB)，跳过元数据嵌入`
-      );
+    const container = detectAudioContainer(base64ToBytes(head.data as string));
+    if (!container) {
+      logger.warn("download", "非 MP3/FLAC 文件，跳过元数据嵌入", { filePath });
       return;
     }
 
     if (toastId) toast.loading("正在写入元数据...", { id: toastId });
 
-    const readResult = await Filesystem.readFile({
-      path: filePath,
+    const tags = await collectTags(track, container);
+    if (!tags) return;
+
+    // 原生侧需要绝对 URI，filePath 是相对下载根目录的路径
+    const { uri } = await Filesystem.getUri({
       directory: STORAGE_CONFIG.BASE_DIR,
-    });
-
-    const blob = base64ToBlob(readResult.data as string, "audio/mpeg");
-
-    const store = useMusicStore.getState();
-    const result = await embedMetadata(blob, track, {
-      embedCover: store.embedCover,
-      embedLyric: store.embedLyric,
-    });
-
-    const newBase64 = await blobToBase64(result.blob);
-
-    await Filesystem.writeFile({
       path: filePath,
-      data: newBase64,
-      directory: STORAGE_CONFIG.BASE_DIR,
+    });
+    const { writeTagsToFile } = await import("./tag-writer");
+    const action = await writeTagsToFile(
+      { path: filePath, directory: STORAGE_CONFIG.BASE_DIR, uri },
+      container,
+      tags
+    );
+    logger.info("download", "元数据嵌入完成", {
+      filePath,
+      container,
+      action,
     });
   } catch (e) {
     logger.warn("download", "Native 元数据嵌入失败", e);
   }
-}
-
-/** 原生方法是否存在：未同步原生改动时方法为 undefined，直接调用会同步抛 TypeError。 */
-function isFlacLyricWriteSupported(): boolean {
-  const probe = LocalMusicPlugin as Partial<typeof LocalMusicPlugin>;
-  return typeof probe.writeEmbeddedLyrics === "function";
-}
-
-/**
- * FLAC 内嵌歌词：交给原生流式重写 VORBIS_COMMENT，音频帧不经过 JS，
- * 因此不受 MP3 路径的 base64 往返与 10MB 体积上限限制。
- * 封面暂不支持（FLAC PICTURE 块需重建整文件，代价过高）。
- */
-async function embedLyricsToFlac(
-  filePath: string,
-  track: MusicTrack,
-  toastId?: string
-) {
-  const store = useMusicStore.getState();
-  if (!store.embedLyric) return;
-
-  if (!isFlacLyricWriteSupported()) {
-    logger.warn("download", "当前安装包不支持 FLAC 歌词内嵌，请更新应用");
-    return;
-  }
-
-  try {
-    if (store.embedCover) {
-      logger.info("download", "FLAC 暂不支持内嵌封面，已跳过");
-    }
-
-    const embedLyric = await fetchEmbedLyric(track);
-    if (!embedLyric) {
-      logger.info("download", "无歌词，跳过 FLAC 歌词内嵌", { filePath });
-      return;
-    }
-
-    if (toastId) toast.loading("正在写入歌词...", { id: toastId });
-
-    // 原生侧需要绝对 URI（file:// 或 content://），filePath 是相对下载根目录的路径
-    const fileUri = await Filesystem.getUri({
-      directory: STORAGE_CONFIG.BASE_DIR,
-      path: filePath,
-    });
-
-    const result = await LocalMusicPlugin.writeEmbeddedLyrics({
-      localPath: fileUri.uri,
-      lyric: embedLyric.lyric,
-      tlyric: embedLyric.tlyric,
-    });
-
-    if (result.success) {
-      logger.info("download", "FLAC 歌词内嵌完成", { filePath });
-    } else {
-      logger.warn("download", "FLAC 歌词内嵌失败", {
-        filePath,
-        error: result.error,
-      });
-    }
-  } catch (e) {
-    logger.warn("download", "FLAC 歌词内嵌异常", e);
-  }
-}
-
-async function blobToBase64(blob: Blob): Promise<string> {
-  const buffer = await blob.arrayBuffer();
-  const bytes = new Uint8Array(buffer);
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary);
 }
 
 /* ================= Web 下载 ================= */
@@ -562,11 +456,12 @@ async function applyMetadata(
   if (toastId) toast.loading("正在写入元数据...", { id: toastId });
 
   try {
-    const result = await embedMetadata(blob, track, {
-      embedCover: store.embedCover,
-      embedLyric: store.embedLyric,
-    });
-    return result.blob;
+    const head = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
+    const container = detectAudioContainer(head);
+    const tags = container && (await collectTags(track, container));
+    if (!container || !tags) return blob;
+    const { writeTagsToBlob } = await import("./tag-writer");
+    return await writeTagsToBlob(blob, container, tags);
   } catch (e) {
     logger.warn("download", "元数据嵌入失败", e);
     return blob;

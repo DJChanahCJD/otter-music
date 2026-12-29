@@ -37,11 +37,6 @@ export interface EmbeddedLyricsResult {
   error?: string;
 }
 
-export interface WriteEmbeddedLyricsResult {
-  success: boolean;
-  error?: string;
-}
-
 export interface HasPermissionResult {
   hasPermission: boolean;
 }
@@ -94,6 +89,14 @@ export interface ScanFilterMutationResult {
   error?: string;
 }
 
+/** 新字节（base64），或原文件的一段区间。 */
+export type FilePart = { data: string } | { offset: number; length: number };
+
+export interface ApplyPartsResult {
+  success: boolean;
+  error?: string;
+}
+
 export interface LocalMusicPlugin {
   scanLocalMusic(): Promise<ScanResult>;
   scanAllStorage(): Promise<ScanResult>;
@@ -104,12 +107,15 @@ export interface LocalMusicPlugin {
   getEmbeddedLyrics(options: {
     localPath: string;
   }): Promise<EmbeddedLyricsResult>;
-  /** FLAC 专用：原生流式重写 VORBIS_COMMENT 写入歌词，原文/译文用 [TLYRIC] 分隔 */
-  writeEmbeddedLyrics(options: {
+  /** 按顺序把新字节与原文件区间写入同目录临时文件，校验大小后替换原文件；音频不过桥 */
+  applyParts(options: {
     localPath: string;
-    lyric: string;
-    tlyric?: string;
-  }): Promise<WriteEmbeddedLyricsResult>;
+    parts: FilePart[];
+    /** 生成 parts 时原文件的大小，不一致则拒绝写入 */
+    sourceSize: number;
+    /** 输出文件的预期大小 */
+    size: number;
+  }): Promise<ApplyPartsResult>;
   openManageStorageSettings(): Promise<void>;
   hasAllStoragePermission(): Promise<HasPermissionResult>;
   deleteLocalMusic(options: { localPath: string }): Promise<DeleteResult>;

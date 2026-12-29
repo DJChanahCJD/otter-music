@@ -39,16 +39,14 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
 
+import org.json.JSONArray;
 import org.json.JSONException;
+import org.json.JSONObject;
 
-import java.io.BufferedOutputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.ByteBuffer;
@@ -449,33 +447,44 @@ public class LocalMusicPlugin extends Plugin {
     }
 
     /**
-     * 把歌词写入 FLAC 的 VORBIS_COMMENT 块。
-     *
-     * 音频帧以流式方式复制到临时文件，内存占用与文件大小无关（只在内存里重建 Comment 条目），
-     * 成功后再替换原文件，失败时原文件保持不变。MP3 走 JS 侧 ID3 写入，不走此方法。
+     * 按顺序拼接新字节（base64）与原文件区间，写入同目录临时文件并替换原文件。
+     * 音频区间由原生复制，不经过 JS。仅支持普通路径与 file:// URI。
      */
     @PluginMethod
-    public void writeEmbeddedLyrics(PluginCall call) {
+    public void applyParts(PluginCall call) {
         String localPath = call.getString("localPath");
-        String lyric = call.getString("lyric");
-        String tlyric = call.getString("tlyric");
-        if (!isValid(localPath)) {
-            resolveError(call, "localPath is required");
+        JSArray parts = call.getArray("parts");
+        JSObject options = call.getData();
+        if (!isValid(localPath) || parts == null || !options.has("sourceSize") || !options.has("size")) {
+            resolveError(call, "localPath, parts, sourceSize and size are required");
             return;
         }
-        if (!isValid(lyric)) {
-            resolveError(call, "lyric is required");
+        if (localPath.startsWith(SCHEME_CONTENT)) {
+            resolveError(call, "content:// is not supported");
             return;
         }
 
         ioExecutor.execute(() -> {
             try {
-                writeFlacLyrics(localPath, lyric, tlyric);
+                FileParts.replace(new File(resolvePlainPath(localPath)), readParts(parts),
+                        options.getLong("sourceSize"), options.getLong("size"));
                 mainHandler.post(() -> resolveSuccess(call, null, null));
             } catch (Exception e) {
                 mainHandler.post(() -> resolveError(call, "Failed: " + e.getMessage()));
             }
         });
+    }
+
+    /** 解析 JS 传入的 parts：{ data } 或 { offset, length }。 */
+    static List<FileParts.Part> readParts(JSONArray parts) throws JSONException {
+        List<FileParts.Part> result = new ArrayList<>();
+        for (int i = 0; i < parts.length(); i++) {
+            JSONObject part = parts.getJSONObject(i);
+            result.add(part.has("data")
+                    ? FileParts.Part.bytes(Base64.decode(part.getString("data"), Base64.DEFAULT))
+                    : FileParts.Part.range(part.getLong("offset"), part.getLong("length")));
+        }
+        return result;
     }
 
     @PluginMethod
@@ -836,9 +845,6 @@ public class LocalMusicPlugin extends Plugin {
     /** FLAC metadata block 中 VORBIS_COMMENT 的块类型。 */
     private static final int FLAC_BLOCK_VORBIS_COMMENT = 4;
 
-    /** FLAC metadata block 中 PADDING 的块类型。 */
-    private static final int FLAC_BLOCK_PADDING = 1;
-
     /** 歌词可能出现的 Vorbis Comment 键名，数组顺序即优先级。 */
     private static final String[] FLAC_LYRIC_KEYS = {
             "LYRICS", "UNSYNCEDLYRICS", "UNSYNCED LYRICS", "SYNCEDLYRICS", "LYRIC"
@@ -846,15 +852,6 @@ public class LocalMusicPlugin extends Plugin {
 
     /** 单个 metadata block / tag 允许读取的上限，避免异常文件申请超大内存。 */
     private static final int MAX_METADATA_BLOCK = 5 * 1024 * 1024;
-
-    /** 写入歌词后保留的 PADDING 块长度，符合 FLAC 惯例。 */
-    private static final int FLAC_WRITE_PADDING = 8 * 1024;
-
-    /** 流式复制音频帧的缓冲区大小，保证内存占用与文件大小无关。 */
-    private static final int COPY_BUFFER_SIZE = 64 * 1024;
-
-    /** 原文件没有 VORBIS_COMMENT 时使用的 vendor。 */
-    private static final String DEFAULT_VORBIS_VENDOR = "Otter Music";
 
     /** 按文件魔数分派解析器，从内嵌 tag 中提取歌词并拆分为 [lyric, tlyric]。 */
     private String[] extractEmbeddedLyrics(String localPath) throws IOException {
@@ -1010,159 +1007,6 @@ public class LocalMusicPlugin extends Plugin {
             bestRank = rank;
         }
         return best;
-    }
-
-    /** 将歌词（原文 + 可选译文）写入 FLAC 的 VORBIS_COMMENT。 */
-    private void writeFlacLyrics(String localPath, String lyric, String tlyric) throws IOException {
-        String payload = isValid(tlyric)
-                ? lyric + "\n" + TLYRIC_DELIMITER + "\n" + tlyric
-                : lyric;
-
-        if (localPath.startsWith(SCHEME_CONTENT)) {
-            File cacheTemp = new File(getContext().getCacheDir(), "otter-lyric-" + System.nanoTime() + ".flac");
-            try {
-                rewriteFlacFile(localPath, cacheTemp, payload);
-                try (InputStream in = new FileInputStream(cacheTemp);
-                     OutputStream out = getContext().getContentResolver()
-                             .openOutputStream(Uri.parse(localPath), "rwt")) {
-                    if (out == null) throw new IOException("Cannot open output stream");
-                    copyRemaining(in, out);
-                }
-            } finally {
-                cacheTemp.delete();
-            }
-            return;
-        }
-
-        File target = new File(resolvePlainPath(localPath));
-        if (!target.exists()) throw new IOException("File not found");
-
-        // 临时文件与目标同目录，renameTo 才是同一文件系统上的替换
-        File temp = new File(target.getParentFile(), target.getName() + ".tmp");
-        try {
-            rewriteFlacFile(target.getAbsolutePath(), temp, payload);
-            if (!temp.renameTo(target)) throw new IOException("Failed to replace file");
-        } catch (IOException | RuntimeException e) {
-            temp.delete();
-            throw e;
-        }
-    }
-
-    /** 重建 FLAC：替换 VORBIS_COMMENT 中的歌词，其余 metadata 块与音频帧原样流式复制。 */
-    private void rewriteFlacFile(String sourcePath, File targetFile, String lyric) throws IOException {
-        try (InputStream in = openLocalInputStream(sourcePath);
-             OutputStream out = new BufferedOutputStream(
-                     new FileOutputStream(targetFile), COPY_BUFFER_SIZE)) {
-            if (in == null) throw new IOException("Cannot open file");
-
-            byte[] magic = readExact(in, 4);
-            if (magic == null || magic[0] != 'f' || magic[1] != 'L' || magic[2] != 'a' || magic[3] != 'C') {
-                throw new IOException("Not a FLAC file");
-            }
-            out.write(magic);
-
-            VorbisComment sourceComment = null;
-            boolean isLast = false;
-            while (!isLast) {
-                byte[] blockHeader = readExact(in, 4);
-                if (blockHeader == null) throw new IOException("Truncated FLAC metadata");
-
-                isLast = (blockHeader[0] & 0x80) != 0;
-                int blockType = blockHeader[0] & 0x7F;
-                int blockLength = ((blockHeader[1] & 0xFF) << 16)
-                        | ((blockHeader[2] & 0xFF) << 8)
-                        | (blockHeader[3] & 0xFF);
-
-                if (blockType == FLAC_BLOCK_VORBIS_COMMENT) {
-                    if (blockLength > MAX_METADATA_BLOCK) throw new IOException("Vorbis comment too large");
-                    byte[] block = readExact(in, blockLength);
-                    if (block == null) throw new IOException("Truncated vorbis comment");
-                    sourceComment = parseVorbisComment(block);
-                    continue;
-                }
-
-                // 旧 PADDING 丢弃，统一在 metadata 末尾补一个新的
-                if (blockType == FLAC_BLOCK_PADDING) {
-                    if (!skipFully(in, blockLength)) throw new IOException("Truncated padding");
-                    continue;
-                }
-
-                writeBlockHeader(out, blockType, blockLength, false);
-                if (!copyExact(in, out, blockLength)) throw new IOException("Truncated FLAC block");
-            }
-
-            byte[] comment = buildVorbisComment(sourceComment, lyric);
-            writeBlockHeader(out, FLAC_BLOCK_VORBIS_COMMENT, comment.length, false);
-            out.write(comment);
-
-            writeBlockHeader(out, FLAC_BLOCK_PADDING, FLAC_WRITE_PADDING, true);
-            out.write(new byte[FLAC_WRITE_PADDING]);
-
-            copyRemaining(in, out);
-        }
-    }
-
-    /** 在原有条目基础上替换歌词键，保留 vendor 与其它字段。 */
-    private byte[] buildVorbisComment(VorbisComment source, String lyric) throws IOException {
-        String vendor = source != null && isValid(source.vendor) ? source.vendor : DEFAULT_VORBIS_VENDOR;
-
-        List<byte[]> entries = new ArrayList<>();
-        if (source != null) {
-            for (String entry : source.entries) {
-                int equalsIdx = entry.indexOf('=');
-                if (equalsIdx <= 0) continue;
-                if (flacLyricKeyRank(entry.substring(0, equalsIdx).trim()) >= 0) continue;
-                entries.add(entry.getBytes(StandardCharsets.UTF_8));
-            }
-        }
-        entries.add(("LYRICS=" + lyric).getBytes(StandardCharsets.UTF_8));
-
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        byte[] vendorBytes = vendor.getBytes(StandardCharsets.UTF_8);
-        writeLeInt(out, vendorBytes.length);
-        out.write(vendorBytes, 0, vendorBytes.length);
-        writeLeInt(out, entries.size());
-        for (byte[] entry : entries) {
-            writeLeInt(out, entry.length);
-            out.write(entry, 0, entry.length);
-        }
-        return out.toByteArray();
-    }
-
-    /** 写出 metadata block 头：last 标志 + 类型 + 24 位大端长度。 */
-    private void writeBlockHeader(OutputStream out, int blockType, int length, boolean isLast) throws IOException {
-        out.write((isLast ? 0x80 : 0) | (blockType & 0x7F));
-        out.write((length >> 16) & 0xFF);
-        out.write((length >> 8) & 0xFF);
-        out.write(length & 0xFF);
-    }
-
-    /** 写出小端 32 位整数。 */
-    private void writeLeInt(OutputStream out, int value) throws IOException {
-        out.write(value & 0xFF);
-        out.write((value >> 8) & 0xFF);
-        out.write((value >> 16) & 0xFF);
-        out.write((value >> 24) & 0xFF);
-    }
-
-    /** 复制指定长度的数据；源数据不足返回 false。 */
-    private boolean copyExact(InputStream in, OutputStream out, int length) throws IOException {
-        byte[] buffer = new byte[COPY_BUFFER_SIZE];
-        int remaining = length;
-        while (remaining > 0) {
-            int read = in.read(buffer, 0, Math.min(buffer.length, remaining));
-            if (read < 0) return false;
-            out.write(buffer, 0, read);
-            remaining -= read;
-        }
-        return true;
-    }
-
-    /** 复制输入流剩余全部内容。 */
-    private void copyRemaining(InputStream in, OutputStream out) throws IOException {
-        byte[] buffer = new byte[COPY_BUFFER_SIZE];
-        int read;
-        while ((read = in.read(buffer)) >= 0) out.write(buffer, 0, read);
     }
 
     /** 返回歌词键名的优先级，-1 表示不是歌词键。 */
